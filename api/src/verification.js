@@ -23,7 +23,26 @@ app.http('verification',{methods:['POST'],authLevel:'anonymous',route:'verificat
  const raw=await request.text();if(raw.length>2048)return reply(400,{error:'Invalid verification request.'});
  let d;try{d=JSON.parse(raw);}catch{return reply(400,{error:'Invalid verification request.'});}
  const email=normalizeEmail(d?.email),submissionId=d?.submissionId;
- if(!eligible(email)||typeof submissionId!=='string'||!uuid.test(submissionId))return reply(403,{error:'Use an authorised company work email or contact BetaBoard.'});
+ if (!(process.env.RECRUITMENT_EMAIL_DOMAINS || '').trim()) {
+    return reply(503, {
+        error: 'Email domain configuration is missing.',
+        code: 'EMAIL_DOMAINS_MISSING'
+    });
+}
+
+if (!eligible(email)) {
+    return reply(403, {
+        error: 'Work email domain is not authorised.',
+        code: 'EMAIL_DOMAIN_REJECTED'
+    });
+}
+
+if (typeof submissionId !== 'string' || !uuid.test(submissionId)) {
+    return reply(400, {
+        error: 'Invalid submission reference. Refresh the page.',
+        code: 'INVALID_SUBMISSION_ID'
+    });
+}
  if(!allow(hash(email),'send-code',3,600000))return reply(429,{error:'Too many code requests. Try again in 10 minutes.'});
  const code=String(crypto.randomInt(0,100000000)).padStart(8,'0'),nonce=crypto.randomBytes(24).toString('hex');
  const claims={email,submissionId,nonce,exp:Date.now()+600000,proof:mac('code:'+nonce+':'+code)};
