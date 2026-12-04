@@ -1,6 +1,7 @@
 'use strict';
 const { app } = require('@azure/functions');
-const { partnerFor, reply, hash, normalizeEmail, allow } = require('./partners');
+const { reply, hash, normalizeEmail, allow } = require('./partners');
+const { verifyChallenge } = require('./verification');
 const MAX_FILE = 10 * 1024 * 1024;
 const MAX_REQUEST = MAX_FILE + 128 * 1024;
 class BadInput extends Error {}
@@ -42,13 +43,13 @@ function validDocx(b) {
     }
     return offset===end && names.has('[Content_Types].xml') && names.has('word/document.xml');
 }
-async function payloadFor(request, partner) {
+async function payloadFor(request) {
     const len = request.headers.get('content-length');
     if (len !== null && (!/^\d+$/.test(len) || Number(len)>MAX_REQUEST)) throw new BadInput();
     if (!/^multipart\/form-data\s*;/i.test(request.headers.get('content-type') || '')) throw new BadInput();
     let form;
     try { form=await request.formData(); } catch { throw new BadInput(); }
-    const allowed = new Set(['vacancyId','name','available','rate','experience','licences','notes','recruiterName','recruiterEmail','consent','resumeName','resume','submissionId']);
+    const allowed = new Set(['vacancyId','name','available','rate','experience','licences','notes','recruiterName','recruiterEmail','consent','resumeName','resume','submissionId','agencyName','verificationChallenge','verificationCode']);
     for (const key of form.keys()) if (!allowed.has(key)) throw new BadInput();
     const vacancyText=field(form,'vacancyId',16);
     const vacancyId=Number(vacancyText);
@@ -57,10 +58,14 @@ async function payloadFor(request, partner) {
     if (!validDate(available) || !/^\d{1,4}(?:\.\d{1,2})?$/.test(rateText) || rate<0.01 || rate>9999) throw new BadInput();
     const experience=field(form,'experience',1500), licences=field(form,'licences',350,false), notes=field(form,'notes',1000,false);
     const recruiterName=field(form,'recruiterName',120), recruiterEmail=normalizeEmail(field(form,'recruiterEmail',254));
-    if (recruiterEmail !== partner.email) return { forbidden: true };
+    const agencyName=field(form,'agencyName',200);
     if (field(form,'consent',4) !== 'true') throw new BadInput();
     const submissionId=field(form,'submissionId',36);
     if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(submissionId)) throw new BadInput();
+    const challenge=field(form,'verificationChallenge',2048);
+    const code=field(form,'verificationCode',8);
+    if (!verifyChallenge(challenge,code,recruiterEmail,submissionId)) return { forbidden: true };
+    if (!allow('verified:'+recruiterEmail,'submit',8,600000)) return { throttled: true };
     const files=form.getAll('resume');
     const file=files[0];
     if (files.length!==1 || !file || typeof file==='string' || typeof file.arrayBuffer!=='function' || !file.size || file.size>MAX_FILE) throw new BadInput();
@@ -70,32 +75,72 @@ async function payloadFor(request, partner) {
     if (!extension) throw new BadInput();
     const bytes=Buffer.from(await file.arrayBuffer());
     if (bytes.length!==file.size || (extension==='pdf' ? !bytes.subarray(0,5).equals(Buffer.from('%PDF-')) || !bytes.subarray(-2048).includes(Buffer.from('%%EOF')) : !validDocx(bytes))) throw new BadInput();
-    const submissionKey=hash(partner.id+'\n'+submissionId.toLowerCase()).slice(0,32);
-    return { vacancyId,name,available,rate,experience,licences,notes,recruiterName,recruiterEmail,agencyName:partner.agencyName,consent:true,resumeName,resumeExtension:extension,resumeBase64:bytes.toString('base64'),submissionKey };
+    const submissionKey=hash(recruiterEmail+'\n'+submissionId.toLowerCase()).slice(0,32);
+    return { vacancyId,name,available,rate,experience,licences,notes,recruiterName,recruiterEmail,agencyName,consent:true,resumeName,resumeExtension:extension,resumeBase64:bytes.toString('base64'),submissionKey };
 }
+// Diagnostics are deliberately limited to non-sensitive error codes.
+function failure(context, code, message, extra = {}) {
+    context.error('Candidate API: ' + code);
+    return reply(503, { error: message + ' [' + code + ']', code, ...extra });
+}
+
 app.http('candidates', {
-    methods: ['POST'], authLevel:'anonymous', route:'candidates',
-    handler: async (request,context) => {
-        try {
-            if (process.env.CANDIDATE_INTAKE_ENABLED !== 'true') return reply(503,{error:'Candidate submissions are not available yet.'});
-            const partner=partnerFor(request);
-            if (!partner) return reply(401,{error:'Open your private BetaBoard recruitment link.'});
-            if (!allow(partner.id,'submit',8,600000)) return reply(429,{error:'Too many requests. Please try again later.'});
-            const payload=await payloadFor(request,partner);
-            if (payload.forbidden) return reply(403,{error:'Use the work email associated with your private recruitment link.'});
-            const url=new URL(process.env.CANDIDATES_FLOW_URL || '');
-            if (url.protocol!=='https:' || url.username || url.password) throw new Error('Invalid configuration');
-            const result=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify(payload),redirect:'error',signal:AbortSignal.timeout(35000)});
-            if (result.status===409) return reply(409,{error:'The vacancy is closed or the submission was not eligible. Contact BetaBoard if you have already submitted this candidate.'});
-            if (![200,201].includes(result.status)) throw new Error('Upstream failure');
-            const data=await result.json();
-            if (typeof data?.id!=='string' || !/^CAN-[A-Za-z0-9_-]{1,100}$/.test(data.id) || data.status!=='Submitted' || !Number.isFinite(Date.parse(data.submitted))) throw new Error('Unconfirmed result');
-            return reply(result.status,{id:data.id,status:'Submitted',submitted:data.submitted});
-        } catch(e) {
-            if (e instanceof BadInput) return reply(400,{error:'Please check the required fields and provide a valid PDF or DOCX resume (up to 10 MB).'});
-            // No payloads, personal data, token, signed flow URL or exception details in logs.
-            context.error('Candidate intake failed or outcome unconfirmed.');
-            return reply(503,{error:'Submission could not be confirmed. Contact BetaBoard to check whether it was received before submitting again.'});
+    methods: ['POST'], authLevel: 'anonymous', route: 'candidates',
+    handler: async (request, context) => {
+        if (process.env.CANDIDATE_INTAKE_ENABLED !== 'true') {
+            return reply(503, { error: 'Candidate submissions are not available yet.', code: 'INTAKE_DISABLED' });
         }
+        const configured = (process.env.CANDIDATES_FLOW_URL || '').trim();
+        if (!configured) return failure(context, 'CANDIDATES_FLOW_URL_MISSING', 'Candidate submission service is not configured.');
+        let url;
+        try {
+            url = new URL(configured);
+            if (url.protocol !== 'https:' || url.username || url.password || url.hash || !url.searchParams.get('sig')) {
+                throw new Error('Invalid signed URL');
+            }
+        } catch {
+            return failure(context, 'CANDIDATES_FLOW_URL_INVALID', 'Candidate submission service configuration is invalid.');
+        }
+
+        if (!allow('public','submit',120,600000)) return reply(429,{error:'Too many requests. Please try again later.'});
+        let payload;
+        try { payload = await payloadFor(request); }
+        catch (e) {
+            if (e instanceof BadInput) return reply(400, { error: 'Please check the required fields and provide a valid PDF or DOCX resume (up to 10 MB).' });
+            return failure(context, 'SUBMISSION_VALIDATION_FAILED', 'Candidate submission could not be processed.');
+        }
+        if (payload.forbidden) return reply(403, { error: 'Email verification is invalid or expired. Request a new code and try again.' });
+        if (payload.throttled) return reply(429,{error:'Too many submissions. Please try again later.'});
+
+        const unconfirmed = 'Submission could not be confirmed. Contact BetaBoard to check whether it was received before submitting again.';
+        let result;
+        try {
+            result = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify(payload),
+                redirect: 'manual',
+                signal: AbortSignal.timeout(35000)
+            });
+        } catch (e) {
+            const networkCode = e?.cause?.code;
+            const code = e?.name === 'TimeoutError' || e?.name === 'AbortError' || networkCode === 'UND_ERR_CONNECT_TIMEOUT'
+                ? 'CANDIDATE_FLOW_TIMEOUT'
+                : ['ENOTFOUND', 'EAI_AGAIN'].includes(networkCode)
+                    ? 'CANDIDATE_FLOW_DNS_FAILURE'
+                    : 'CANDIDATE_FLOW_CONNECTION_FAILED';
+            return failure(context, code, unconfirmed);
+        }
+        if (result.status === 409) return reply(409, { error: 'The vacancy is closed or the submission was not eligible. Contact BetaBoard if you have already submitted this candidate.' });
+        if (![200, 201].includes(result.status)) {
+            return failure(context, 'CANDIDATE_FLOW_HTTP_' + result.status, unconfirmed, { upstreamStatus: result.status });
+        }
+        let data;
+        try { data = await result.json(); }
+        catch { return failure(context, 'CANDIDATE_FLOW_RESPONSE_INVALID', unconfirmed); }
+        if (typeof data?.id !== 'string' || !/^CAN-[A-Za-z0-9_-]{1,100}$/.test(data.id) || data.status !== 'Submitted' || !Number.isFinite(Date.parse(data.submitted))) {
+            return failure(context, 'CANDIDATE_FLOW_CONFIRMATION_INVALID', unconfirmed);
+        }
+        return reply(result.status, { id: data.id, status: 'Submitted', submitted: data.submitted });
     }
 });
